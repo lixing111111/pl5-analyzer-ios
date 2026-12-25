@@ -77,13 +77,15 @@ jobs:
           ls -lh "$IPA_PATH"
 
           python3 - "$IPA_PATH" <<'PY'
-          import sys, zipfile
+          import plistlib, sys, zipfile
           ipa = sys.argv[1]
           with zipfile.ZipFile(ipa) as zf:
               names = set(zf.namelist())
+              plist = plistlib.loads(zf.read("Payload/PL5Analyzer.app/Info.plist"))
           required_suffixes = [
               "Payload/PL5Analyzer.app/PL5Analyzer",
               "Payload/PL5Analyzer.app/Info.plist",
+              "Payload/PL5Analyzer.app/Assets.car",
               "Payload/PL5Analyzer.app/web/index.html",
               "Payload/PL5Analyzer.app/web/ios_bridge.js",
               "Payload/PL5Analyzer.app/web/pyodide_worker.js",
@@ -106,7 +108,14 @@ jobs:
           if missing:
               print("Sample entries:", sorted(list(names))[:40])
               raise SystemExit(f"IPA missing required entries: {missing}")
-          print(f"Verified IPA OK: {len(names)} entries, all {len(required_suffixes)} required assets present.")
+
+          assert plist.get("CFBundleDisplayName") == "排列五分析", f"Bad CFBundleDisplayName: {plist.get('CFBundleDisplayName')}"
+          assert plist.get("CFBundleShortVersionString") == "1.0.1", f"Bad version: {plist.get('CFBundleShortVersionString')}"
+          assert "UIApplicationSceneManifest" in plist, "Missing UIApplicationSceneManifest in Info.plist"
+          assert "NSAppTransportSecurity" in plist, "Missing NSAppTransportSecurity in Info.plist"
+          assert "UILaunchScreen" in plist, "Missing UILaunchScreen in Info.plist"
+          assert plist.get("UIDeviceFamily") == [1], f"Expected iPhone-only UIDeviceFamily [1], got {plist.get('UIDeviceFamily')}"
+          print(f"Verified IPA OK: {len(names)} entries, Info.plist DisplayName={plist.get('CFBundleDisplayName')}, SceneManifest & ATS intact.")
           PY
 
       - name: Upload unsigned IPA artifact

@@ -22,12 +22,11 @@ targets:
     type: application
     platform: iOS
     deploymentTarget: "17.0"
-    info:
-      path: PL5Analyzer/Info.plist
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.wodshi.pl5analyzer
         PRODUCT_NAME: PL5Analyzer
+        TARGETED_DEVICE_FAMILY: "1"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         INFOPLIST_FILE: PL5Analyzer/Info.plist
     sources:
