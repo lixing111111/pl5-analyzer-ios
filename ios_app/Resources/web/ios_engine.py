@@ -8,8 +8,11 @@ persistence into the iOS app sandbox.
 from __future__ import annotations
 
 import gc
+import importlib.util
 import json
 import os
+import sys
+import types
 from pathlib import Path
 from typing import Any
 
@@ -21,6 +24,31 @@ _PERSIST_FILENAMES = (
     "pl5_history_full.json",
     "pl5_history_full.csv",
 )
+
+
+def _install_pyodide_stdlib_shims() -> None:
+    """Install minimal stdlib shims for modules stripped from Pyodide (e.g. ssl)."""
+    if "ssl" in sys.modules:
+        return
+    if importlib.util.find_spec("ssl") is not None:
+        return
+
+    ssl_shim = types.ModuleType("ssl")
+
+    class SSLError(OSError):
+        pass
+
+    class SSLContext:
+        def set_ciphers(self, _ciphers: str) -> None:
+            pass
+
+    def create_default_context(*_args: Any, **_kwargs: Any) -> SSLContext:
+        return SSLContext()
+
+    ssl_shim.SSLError = SSLError  # type: ignore[attr-defined]
+    ssl_shim.SSLContext = SSLContext  # type: ignore[attr-defined]
+    ssl_shim.create_default_context = create_default_context  # type: ignore[attr-defined]
+    sys.modules["ssl"] = ssl_shim
 
 
 def _sync_module_paths(data_dir: Path) -> None:
@@ -68,6 +96,7 @@ def init_engine(data_dir: str) -> dict[str, Any]:
     os.environ["MKL_NUM_THREADS"] = "1"
 
     _DATA_DIR = resolved
+    _install_pyodide_stdlib_shims()
     _sync_module_paths(resolved)
     _sync_sci_module_paths(resolved)
 
@@ -377,16 +406,20 @@ def handle_request(
     return {"status": 404, "payload": {"error": f"未知接口: {verb} {clean_path}"}, "persist_files": {}}
 
 
+def _is_js_null(value: Any) -> bool:
+    return value is None or type(value).__name__ == "JsNull"
+
+
 def handle_request_json(
     method: str,
     path: str,
     body_json: str = "{}",
     upstream_xml_bytes: Any = None,
-    upstream_error: str | None = None,
+    upstream_error: Any = None,
 ) -> str:
     """Wrapper for Pyodide JS bridge returning a single JSON string (avoids PyProxy leaks)."""
     raw_bytes: bytes | None = None
-    if upstream_xml_bytes is not None:
+    if not _is_js_null(upstream_xml_bytes):
         if isinstance(upstream_xml_bytes, (bytes, bytearray, memoryview)):
             raw_bytes = bytes(upstream_xml_bytes)
         elif hasattr(upstream_xml_bytes, "to_bytes"):
@@ -394,11 +427,13 @@ def handle_request_json(
         else:
             raw_bytes = bytes(upstream_xml_bytes)
 
+    clean_error: str | None = None if _is_js_null(upstream_error) else str(upstream_error)
+
     result = handle_request(
         method=method,
         path=path,
         body_json=body_json,
         upstream_xml_bytes=raw_bytes,
-        upstream_error=upstream_error,
+        upstream_error=clean_error,
     )
     return json.dumps(result, ensure_ascii=False, allow_nan=False)

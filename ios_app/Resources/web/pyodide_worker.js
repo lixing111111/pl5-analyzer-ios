@@ -171,8 +171,8 @@ async function executeApiCall({ method, path, bodyText }) {
   globals.set("_ios_req_method", method);
   globals.set("_ios_req_path", cleanPath);
   globals.set("_ios_req_body", bodyText || "{}");
-  globals.set("_ios_req_xml", upstreamBytes);
-  globals.set("_ios_req_err", upstreamError);
+  globals.set("_ios_req_xml", upstreamBytes ?? undefined);
+  globals.set("_ios_req_err", upstreamError ?? undefined);
 
   let rawJson;
   try {

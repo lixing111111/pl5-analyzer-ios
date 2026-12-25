@@ -1,0 +1,118 @@
+name: Build iOS Unsigned IPA (iPhone Air)
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build-ipa:
+    runs-on: macos-15
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Show Xcode & toolchain versions
+        run: |
+          xcodebuild -version
+          python3 --version
+          swift --version
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Sync PL5 Python sources, seed data, and dashboard HTML
+        run: bash ios_app/scripts/sync_pl5_assets.sh
+
+      - name: Cache offline Pyodide bundle
+        uses: actions/cache@v4
+        with:
+          path: ios_app/Resources/pyodide
+          key: pyodide-v0.29.5-${{ hashFiles('ios_app/scripts/fetch_pyodide_bundle.py') }}
+
+      - name: Fetch & verify pruned offline Pyodide bundle
+        run: python3 ios_app/scripts/fetch_pyodide_bundle.py --out-dir ios_app/Resources/pyodide
+
+      - name: Run Python packaging unit tests
+        run: |
+          python3 -m unittest discover -s ios_app/tests -p 'test_asset_sync.py' -v
+          python3 -m unittest discover -s ios_app/tests -p 'test_pyodide_bundle.py' -v
+
+      - name: Generate Xcode project with XcodeGen
+        run: xcodegen generate --spec ios_app/project.yml
+
+      - name: Build unsigned Release iOS app (arm64)
+        run: |
+          xcodebuild \
+            -project ios_app/PL5Analyzer.xcodeproj \
+            -scheme PL5Analyzer \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            ARCHS=arm64 \
+            ONLY_ACTIVE_ARCH=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            AD_HOC_CODE_SIGNING_ALLOWED=YES \
+            SYMROOT="$PWD/ios_app/build" \
+            build
+
+      - name: Package and verify unsigned IPA
+        run: |
+          APP_PATH="$PWD/ios_app/build/Release-iphoneos/PL5Analyzer.app"
+          test -d "$APP_PATH"
+          test -f "$APP_PATH/PL5Analyzer"
+
+          STAGE_DIR="$PWD/ios_app/build/ipa_stage"
+          rm -rf "$STAGE_DIR"
+          mkdir -p "$STAGE_DIR/Payload"
+          cp -R "$APP_PATH" "$STAGE_DIR/Payload/PL5Analyzer.app"
+
+          IPA_PATH="$PWD/ios_app/build/PL5-Analyzer-iPhoneAir-unsigned.ipa"
+          (cd "$STAGE_DIR" && zip -qr "$IPA_PATH" Payload)
+
+          ls -lh "$IPA_PATH"
+
+          python3 - "$IPA_PATH" <<'PY'
+          import sys, zipfile
+          ipa = sys.argv[1]
+          with zipfile.ZipFile(ipa) as zf:
+              names = set(zf.namelist())
+          required_suffixes = [
+              "Payload/PL5Analyzer.app/PL5Analyzer",
+              "Payload/PL5Analyzer.app/Info.plist",
+              "Payload/PL5Analyzer.app/web/index.html",
+              "Payload/PL5Analyzer.app/web/ios_bridge.js",
+              "Payload/PL5Analyzer.app/web/pyodide_worker.js",
+              "Payload/PL5Analyzer.app/web/ios_engine.py",
+              "Payload/PL5Analyzer.app/web/ios_styles.css",
+              "Payload/PL5Analyzer.app/pyodide/pyodide.js",
+              "Payload/PL5Analyzer.app/pyodide/pyodide.asm.wasm",
+              "Payload/PL5Analyzer.app/pyodide/pyodide-lock.json",
+              "Payload/PL5Analyzer.app/pl5_python/pl5_web_app.py",
+              "Payload/PL5Analyzer.app/pl5_python/pl5_fetch_and_analyze.py",
+              "Payload/PL5Analyzer.app/pl5_python/pl5_ml_predictor.py",
+              "Payload/PL5Analyzer.app/pl5_python/pl5_recent_patterns.py",
+              "Payload/PL5Analyzer.app/pl5_python/pl5_combined_fusion.py",
+              "Payload/PL5Analyzer.app/pl5_data/pl5_history.json",
+              "Payload/PL5Analyzer.app/pl5_data/pl5_history.csv",
+              "Payload/PL5Analyzer.app/pl5_data/pl5_history_full.json",
+              "Payload/PL5Analyzer.app/pl5_data/pl5_history_full.csv",
+          ]
+          missing = [r for r in required_suffixes if r not in names]
+          if missing:
+              print("Sample entries:", sorted(list(names))[:40])
+              raise SystemExit(f"IPA missing required entries: {missing}")
+          print(f"Verified IPA OK: {len(names)} entries, all {len(required_suffixes)} required assets present.")
+          PY
+
+      - name: Upload unsigned IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: PL5-Analyzer-iPhoneAir-unsigned
+          path: ios_app/build/PL5-Analyzer-iPhoneAir-unsigned.ipa
+          if-no-files-found: error
+          retention-days: 30

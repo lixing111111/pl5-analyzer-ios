@@ -1,0 +1,48 @@
+name: PL5Analyzer
+options:
+  bundleIdPrefix: com.wodshi
+  deploymentTarget:
+    iOS: "17.0"
+  xcodeVersion: "16.0"
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    TARGETED_DEVICE_FAMILY: "1"
+    SUPPORTS_MACCATALYST: NO
+    IPHONEOS_DEPLOYMENT_TARGET: "17.0"
+    MARKETING_VERSION: "1.0.1"
+    CURRENT_PROJECT_VERSION: "1"
+    GENERATE_INFOPLIST_FILE: NO
+    CODE_SIGNING_ALLOWED: NO
+    CODE_SIGNING_REQUIRED: NO
+    CODE_SIGN_IDENTITY: ""
+
+targets:
+  PL5Analyzer:
+    type: application
+    platform: iOS
+    deploymentTarget: "17.0"
+    info:
+      path: PL5Analyzer/Info.plist
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.wodshi.pl5analyzer
+        PRODUCT_NAME: PL5Analyzer
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        INFOPLIST_FILE: PL5Analyzer/Info.plist
+    sources:
+      - path: PL5Analyzer
+        excludes:
+          - Info.plist
+      - path: Resources/web
+        buildPhase: resources
+        type: folder
+      - path: Resources/pyodide
+        buildPhase: resources
+        type: folder
+      - path: Resources/pl5_python
+        buildPhase: resources
+        type: folder
+      - path: Resources/pl5_data
+        buildPhase: resources
+        type: folder
