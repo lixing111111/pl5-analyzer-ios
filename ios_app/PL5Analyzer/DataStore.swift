@@ -4,6 +4,7 @@ enum DataStoreError: LocalizedError {
     case forbiddenFilename(String)
     case missingSeedResource(String)
     case directoryCreationFailed(String)
+    case emptyPayload(String)
 
     var errorDescription: String? {
         switch self {
@@ -13,6 +14,8 @@ enum DataStoreError: LocalizedError {
             return "安装包缺少内置数据文件：\(name)"
         case .directoryCreationFailed(let path):
             return "无法创建本地数据目录：\(path)"
+        case .emptyPayload(let name):
+            return "拒绝写入空数据文件：\(name)"
         }
     }
 }
@@ -82,9 +85,48 @@ final class DataStore {
         guard Self.allowedFilenames.contains(filename) else {
             throw DataStoreError.forbiddenFilename(filename)
         }
+        guard !data.isEmpty else {
+            throw DataStoreError.emptyPayload(filename)
+        }
         try queue.sync {
             let fileURL = dataDirectoryURL.appendingPathComponent(filename)
             try data.write(to: fileURL, options: [.atomic])
+        }
+    }
+
+    /// Validates all entries upfront, stages all temporary files, then commits renames together.
+    func writeFilesBatch(_ files: [String: Data]) throws {
+        guard !files.isEmpty else {
+            throw DataStoreError.emptyPayload("batch")
+        }
+        for (name, data) in files {
+            guard Self.allowedFilenames.contains(name) else {
+                throw DataStoreError.forbiddenFilename(name)
+            }
+            guard !data.isEmpty else {
+                throw DataStoreError.emptyPayload(name)
+            }
+        }
+
+        try queue.sync {
+            let batchID = UUID().uuidString
+            var staged: [(tmp: URL, dest: URL)] = []
+            do {
+                for (name, data) in files.sorted(by: { $0.key < $1.key }) {
+                    let dest = dataDirectoryURL.appendingPathComponent(name)
+                    let tmp = dataDirectoryURL.appendingPathComponent(".\(name).\(batchID).tmp")
+                    try data.write(to: tmp, options: [])
+                    staged.append((tmp: tmp, dest: dest))
+                }
+                for item in staged {
+                    _ = try fileManager.replaceItemAt(item.dest, withItemAt: item.tmp)
+                }
+            } catch {
+                for item in staged where fileManager.fileExists(atPath: item.tmp.path) {
+                    try? fileManager.removeItem(at: item.tmp)
+                }
+                throw error
+            }
         }
     }
 

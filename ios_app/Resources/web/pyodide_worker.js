@@ -34,6 +34,7 @@ let stage1Promise = null;
 let stage2Promise = null;
 let sciReady = false;
 let execQueue = Promise.resolve();
+const cancelledIds = new Set();
 
 function postStage(stage, message) {
   self.postMessage({ type: "stage", stage, message });
@@ -114,6 +115,8 @@ async function bootStage2() {
     sciReady = true;
     self.postMessage({ type: "stage2_ready" });
   } catch (err) {
+    // Reset cached promise so subsequent compute calls can retry cleanly
+    stage2Promise = null;
     const msg = err && err.message ? err.message : String(err);
     self.postMessage({ type: "stage2_error", error: msg });
     throw err;
@@ -124,21 +127,33 @@ async function persistFilesToSandbox(persistFiles) {
   if (!persistFiles || typeof persistFiles !== "object") {
     return;
   }
-  const entries = Object.entries(persistFiles);
-  for (const [filename, content] of entries) {
-    const res = await fetch(`/ios/data/${encodeURIComponent(filename)}`, {
-      method: "PUT",
-      headers: { "Content-Type": "text/plain; charset=utf-8" },
-      body: content,
-    });
-    if (!res.ok) {
-      throw new Error(`本地持久化失败 (${filename}): HTTP ${res.status}`);
-    }
+  const keys = Object.keys(persistFiles);
+  if (keys.length === 0) {
+    return;
+  }
+  const res = await fetch("/ios/data/batch", {
+    method: "POST",
+    headers: { "Content-Type": "application/json; charset=utf-8" },
+    body: JSON.stringify(persistFiles),
+  });
+  if (!res.ok) {
+    const errText = (await res.text()).trim();
+    throw new Error(`本地事务持久化失败: HTTP ${res.status} ${errText}`);
   }
 }
 
-async function executeApiCall({ method, path, bodyText }) {
+async function executeApiCall({ id, method, path, bodyText }) {
+  if (cancelledIds.has(id)) {
+    cancelledIds.delete(id);
+    return { cancelled: true };
+  }
+
   await stage1Promise;
+  if (cancelledIds.has(id)) {
+    cancelledIds.delete(id);
+    return { cancelled: true };
+  }
+
   const cleanPath = String(path || "").split("?")[0];
 
   if (SCI_ENDPOINTS.has(cleanPath)) {
@@ -149,6 +164,14 @@ async function executeApiCall({ method, path, bodyText }) {
       await stage2Promise;
     }
   }
+
+  if (cancelledIds.has(id)) {
+    cancelledIds.delete(id);
+    return { cancelled: true };
+  }
+
+  // Notify bridge that warmup & queue wait are over and compute timer should start now
+  self.postMessage({ type: "api_started", id });
 
   let upstreamBytes = null;
   let upstreamError = null;
@@ -201,13 +224,15 @@ ios_engine.handle_request_json(
     } catch (persistErr) {
       const warnMsg = persistErr && persistErr.message ? persistErr.message : String(persistErr);
       parsed.payload = parsed.payload || {};
+      parsed.payload.fallback = true;
       parsed.payload.warning = parsed.payload.warning
         ? `${parsed.payload.warning}；${warnMsg}`
-        : `数据已刷新但写入沙盒失败：${warnMsg}`;
+        : `数据已刷新但写入沙盒失败（下次启动将回退旧缓存）：${warnMsg}`;
     }
   }
 
   return {
+    cancelled: false,
     status: parsed.status || 200,
     payload: parsed.payload || {},
   };
@@ -221,16 +246,29 @@ stage1Promise = bootStage1().catch((err) => {
 
 self.onmessage = (event) => {
   const msg = event.data || {};
+  if (msg.type === "cancel") {
+    if (msg.id != null) {
+      cancelledIds.add(msg.id);
+    }
+    return;
+  }
   if (msg.type !== "api") {
     return;
   }
   const { id, method, path, bodyText } = msg;
   execQueue = execQueue
-    .then(() => executeApiCall({ method, path, bodyText }))
+    .then(() => executeApiCall({ id, method, path, bodyText }))
     .then((result) => {
+      if (result && result.cancelled) {
+        return;
+      }
       self.postMessage({ type: "api_result", id, ok: true, result });
     })
     .catch((err) => {
+      if (cancelledIds.has(id)) {
+        cancelledIds.delete(id);
+        return;
+      }
       const detail = err && err.message ? err.message : String(err);
       self.postMessage({
         type: "api_result",

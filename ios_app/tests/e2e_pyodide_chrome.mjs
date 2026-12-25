@@ -324,7 +324,34 @@ async function run() {
     assert.equal(refreshOffline.data.latest.issue, "26355");
     console.log(`[PASS 7] /api/refresh offline fallback verified`);
 
-    // 8. Test timeout worker termination + automatic recovery
+    // 8. Test AbortController cancellation releases lock cleanly (no spurious 429 on immediate re-request)
+    const abortCheck = await cdp.evalAsync(`(async () => {
+      const ac = new AbortController();
+      const pAborted = fetch("/api/recent_patterns", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ window: 20, horizon: 3, backtest_draws: 60 }),
+        signal: ac.signal,
+      });
+      ac.abort();
+      let abortedName = null;
+      try {
+        await pAborted;
+      } catch (e) {
+        abortedName = e && e.name ? e.name : String(e);
+      }
+      const rNext = await fetch("/api/recent_patterns", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ window: 15, horizon: 2, backtest_draws: 50 }),
+      });
+      return { abortedName, nextStatus: rNext.status };
+    })()`);
+    assert.equal(abortCheck.abortedName, "AbortError", `Expected AbortError, got ${abortCheck.abortedName}`);
+    assert.equal(abortCheck.nextStatus, 200, `Expected immediate retry after abort to return 200, got ${abortCheck.nextStatus}`);
+    console.log(`[PASS 8] AbortController cancellation & immediate re-request verified`);
+
+    // 9. Test timeout worker termination + automatic recovery
     const timeoutAndRecover = await cdp.evalAsync(`(async () => {
       const rTimeout = await fetch("/api/ml_predict", {
         method: "POST",
@@ -345,10 +372,10 @@ async function run() {
     assert.equal(timeoutAndRecover.tFlag, true, "Expected timeout: true");
     assert.equal(timeoutAndRecover.rStatus, 200, "Worker auto-recovery GET /api/data failed");
     assert.equal(timeoutAndRecover.rLatest, "26355", "Recovered worker must read persisted sandbox data");
-    console.log(`[PASS 8] Timeout 504 + Worker terminate & recovery verified`);
+    console.log(`[PASS 9] Timeout 504 + Worker terminate & recovery verified`);
 
     assert.equal(consoleErrors.length, 0, `Unexpected runtime exceptions: ${consoleErrors.join("; ")}`);
-    console.log("ALL 8 OFFLINE PYODIDE + IPHONE AIR E2E CHECKS PASSED!");
+    console.log("ALL 9 OFFLINE PYODIDE + IPHONE AIR E2E CHECKS PASSED!");
   } finally {
     if (cdp) cdp.close();
     if (chrome) chrome.proc.kill("SIGKILL");

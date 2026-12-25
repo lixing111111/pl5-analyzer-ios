@@ -4,6 +4,7 @@
 
   const ORIGINAL_FETCH = window.fetch.bind(window);
   const API_PREFIX = "/api/";
+  const WARMUP_SAFETY_TIMEOUT_MS = 120000;
   const BUSY_ERRORS = {
     ml: "当前已有预测/回测任务在执行，请等待当前任务完成后再试。",
     pattern: "当前已有近期规律扫描任务在执行，请稍后再试。",
@@ -18,6 +19,16 @@
   let notifiedNativeReady = false;
   const pending = new Map();
   const inFlightLocks = { ml: false, pattern: false, fusion: false };
+
+  function makeAbortError() {
+    try {
+      return new DOMException("The operation was aborted.", "AbortError");
+    } catch (_) {
+      const err = new Error("The operation was aborted.");
+      err.name = "AbortError";
+      return err;
+    }
+  }
 
   function postNative(payload) {
     try {
@@ -42,6 +53,43 @@
     if (beacon) {
       beacon.classList.toggle("online", Boolean(isOnline));
     }
+  }
+
+  function cleanupEntry(id) {
+    const entry = pending.get(id);
+    if (!entry) return null;
+    pending.delete(id);
+    if (entry.timer) clearTimeout(entry.timer);
+    if (entry.warmupTimer) clearTimeout(entry.warmupTimer);
+    if (entry.signal && entry.onAbort) {
+      entry.signal.removeEventListener("abort", entry.onAbort);
+    }
+    if (entry.lockKey) {
+      inFlightLocks[entry.lockKey] = false;
+    }
+    return entry;
+  }
+
+  function startComputeTimer(id) {
+    const entry = pending.get(id);
+    if (!entry || entry.timer) return;
+    if (entry.warmupTimer) {
+      clearTimeout(entry.warmupTimer);
+      entry.warmupTimer = null;
+    }
+    entry.timer = setTimeout(() => {
+      const expired = cleanupEntry(id);
+      if (!expired) return;
+      const secs = Math.round(expired.timeoutMs / 1000);
+      failAllPending("前序任务超时，引擎正在重置，请重试。");
+      spawnWorker();
+      expired.resolve(
+        makeJsonResponse(504, {
+          error: `计算任务超时（超过 ${secs} 秒），已安全中止并重置离线引擎。建议缩小训练窗口、减少回测期数或选择「仅预测」。`,
+          timeout: true,
+        })
+      );
+    }, entry.timeoutMs);
   }
 
   function spawnWorker() {
@@ -92,14 +140,13 @@
         failAllPending(lastError);
         return;
       }
+      if (msg.type === "api_started") {
+        startComputeTimer(msg.id);
+        return;
+      }
       if (msg.type === "api_result") {
-        const entry = pending.get(msg.id);
+        const entry = cleanupEntry(msg.id);
         if (!entry) return;
-        pending.delete(msg.id);
-        clearTimeout(entry.timer);
-        if (entry.lockKey) {
-          inFlightLocks[entry.lockKey] = false;
-        }
         entry.resolve(makeJsonResponse(msg.result.status || 200, msg.result.payload || {}));
       }
     };
@@ -113,13 +160,12 @@
   }
 
   function failAllPending(reason) {
-    for (const [id, entry] of pending.entries()) {
-      pending.delete(id);
-      clearTimeout(entry.timer);
-      if (entry.lockKey) {
-        inFlightLocks[entry.lockKey] = false;
+    const ids = Array.from(pending.keys());
+    for (const id of ids) {
+      const entry = cleanupEntry(id);
+      if (entry) {
+        entry.resolve(makeJsonResponse(500, { error: reason }));
       }
-      entry.resolve(makeJsonResponse(500, { error: reason }));
     }
   }
 
@@ -184,7 +230,11 @@
     return 30000;
   }
 
-  function dispatchToWorker(method, pathname, bodyText) {
+  function dispatchToWorker(method, pathname, bodyText, signal) {
+    if (signal && signal.aborted) {
+      return Promise.reject(makeAbortError());
+    }
+
     const lockKey = resolveLockKey(pathname);
     if (lockKey && inFlightLocks[lockKey]) {
       return Promise.resolve(makeJsonResponse(429, { error: BUSY_ERRORS[lockKey] }));
@@ -199,26 +249,45 @@
     const id = nextReqId++;
     const timeoutMs = resolveTimeoutMs(pathname, bodyText);
 
-    return new Promise((resolve) => {
-      const timer = setTimeout(() => {
-        if (!pending.has(id)) return;
-        pending.delete(id);
-        if (lockKey) {
-          inFlightLocks[lockKey] = false;
-        }
-        const secs = Math.round(timeoutMs / 1000);
-        // Terminate hung WASM worker and immediately rebuild clean engine
-        failAllPending("前序任务超时，引擎正在重置，请重试。");
+    return new Promise((resolve, reject) => {
+      const entry = {
+        resolve,
+        reject,
+        lockKey,
+        timeoutMs,
+        timer: null,
+        warmupTimer: null,
+        signal: signal || null,
+        onAbort: null,
+      };
+
+      // Generous safety cap while waiting for Stage 2 warmup or earlier queued tasks
+      entry.warmupTimer = setTimeout(() => {
+        const expired = cleanupEntry(id);
+        if (!expired) return;
+        failAllPending("离线引擎等待超时，正在重置，请重试。");
         spawnWorker();
-        resolve(
+        expired.resolve(
           makeJsonResponse(504, {
-            error: `计算任务超时（超过 ${secs} 秒），已安全中止并重置离线引擎。建议缩小训练窗口、减少回测期数或选择「仅预测」。`,
+            error: "离线引擎预热或排队超时，已自动重置引擎，请重试。",
             timeout: true,
           })
         );
-      }, timeoutMs);
+      }, WARMUP_SAFETY_TIMEOUT_MS + timeoutMs);
 
-      pending.set(id, { resolve, timer, lockKey });
+      if (signal) {
+        entry.onAbort = () => {
+          const cancelled = cleanupEntry(id);
+          if (!cancelled) return;
+          if (worker) {
+            worker.postMessage({ type: "cancel", id });
+          }
+          cancelled.reject(makeAbortError());
+        };
+        signal.addEventListener("abort", entry.onAbort, { once: true });
+      }
+
+      pending.set(id, entry);
       worker.postMessage({ type: "api", id, method, path: pathname, bodyText });
     });
   }
@@ -245,7 +314,8 @@
       }
     }
 
-    return dispatchToWorker(method, pathname, bodyText);
+    const signal = (init && init.signal) || (typeof input !== "string" && input && input.signal) || null;
+    return dispatchToWorker(method, pathname, bodyText, signal);
   };
 
   window.iOSBridge = {
@@ -258,6 +328,7 @@
       inFlightLocks: { ...inFlightLocks },
     }),
     restartEngine: () => {
+      failAllPending("离线引擎已手动重置，请重新发起请求。");
       spawnWorker();
     },
   };

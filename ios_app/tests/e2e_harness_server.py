@@ -145,6 +145,29 @@ class HarnessHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:  # noqa: N802
         path = self.path.split("?", 1)[0]
+        if path == "/ios/data/batch":
+            length = int(self.headers.get("Content-Length") or "0")
+            if length <= 0:
+                self._send(b"Empty batch", "text/plain; charset=utf-8", 400)
+                return
+            files = json.loads(self.rfile.read(length).decode("utf-8"))
+            if not isinstance(files, dict) or not files:
+                self._send(b"Invalid batch", "text/plain; charset=utf-8", 400)
+                return
+            for fname, content in files.items():
+                if fname not in ALLOWED_DATA_FILES or not isinstance(content, str) or not content:
+                    self._send(b"Forbidden or empty entry", "text/plain; charset=utf-8", 400)
+                    return
+            tmps = []
+            for fname, content in files.items():
+                target = self.server.sandbox_dir / fname
+                tmp = target.with_name(f".{fname}.batch.tmp")
+                tmp.write_bytes(content.encode("utf-8"))
+                tmps.append((tmp, target))
+            for tmp, target in tmps:
+                tmp.replace(target)
+            self._send(b'{"ok":true}', "application/json", 200)
+            return
         if path == "/__harness/mode":
             length = int(self.headers.get("Content-Length") or "0")
             body = json.loads((self.rfile.read(length) if length > 0 else b"{}").decode("utf-8"))

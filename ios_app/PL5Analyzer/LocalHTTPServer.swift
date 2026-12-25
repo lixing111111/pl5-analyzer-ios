@@ -15,7 +15,38 @@ enum LocalServerError: LocalizedError {
     }
 }
 
+/// Mutable chunked receive buffer to avoid O(N^2) CoW copies on multi-chunk PUT/POST bodies.
+private final class ReceiveBuffer {
+    private var chunks: [Data] = []
+    private(set) var totalBytes: Int = 0
+    var headerEndOffset: Int?
+    var method: String = ""
+    var path: String = "/"
+    var contentLength: Int?
+    var isChunkedTransfer: Bool = false
+
+    func append(_ data: Data) {
+        guard !data.isEmpty else { return }
+        chunks.append(data)
+        totalBytes += data.count
+    }
+
+    func joinedData() -> Data {
+        if chunks.isEmpty { return Data() }
+        if chunks.count == 1 { return chunks[0] }
+        var combined = Data(capacity: totalBytes)
+        for chunk in chunks {
+            combined.append(chunk)
+        }
+        chunks = [combined]
+        return combined
+    }
+}
+
 final class LocalHTTPServer {
+    private static let maxHeaderBytes = 64 * 1024
+    private static let maxBodyBytes = 16 * 1024 * 1024
+
     private let dataStore: DataStore
     private let upstreamFetcher: UpstreamFetcher
     private let webRoot: URL
@@ -23,8 +54,15 @@ final class LocalHTTPServer {
     private let pythonRoot: URL
 
     private let queue = DispatchQueue(label: "com.wodshi.pl5analyzer.httpserver", attributes: .concurrent)
+    private let stateLock = NSLock()
     private var listener: NWListener?
-    private(set) var port: UInt16 = 0
+    private var boundPort: UInt16 = 0
+
+    var port: UInt16 {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return boundPort
+    }
 
     private static let mimeTypes: [String: String] = [
         "wasm": "application/wasm",
@@ -56,10 +94,13 @@ final class LocalHTTPServer {
     }
 
     func start() throws -> UInt16 {
-        if let existing = listener, port > 0 {
-            _ = existing
-            return port
+        stateLock.lock()
+        if listener != nil && boundPort > 0 {
+            let existingPort = boundPort
+            stateLock.unlock()
+            return existingPort
         }
+        stateLock.unlock()
 
         let params = NWParameters.tcp
         params.allowLocalEndpointReuse = true
@@ -67,18 +108,75 @@ final class LocalHTTPServer {
 
         let newListener = try NWListener(using: params)
         let readySem = DispatchSemaphore(value: 0)
+        let initLock = NSLock()
+        var initFinished = false
         var startError: Error?
+        var resolvedPort: UInt16 = 0
 
         newListener.stateUpdateHandler = { [weak self] state in
             switch state {
             case .ready:
-                if let boundPort = newListener.port?.rawValue {
-                    self?.port = boundPort
+                let assigned = newListener.port?.rawValue ?? 0
+                initLock.lock()
+                let shouldSignal = !initFinished
+                if shouldSignal {
+                    initFinished = true
+                    resolvedPort = assigned
                 }
-                readySem.signal()
+                initLock.unlock()
+
+                if let self {
+                    self.stateLock.lock()
+                    if self.listener === newListener {
+                        self.boundPort = assigned
+                    }
+                    self.stateLock.unlock()
+                }
+                if shouldSignal {
+                    readySem.signal()
+                }
+
             case .failed(let err):
-                startError = err
-                readySem.signal()
+                initLock.lock()
+                let shouldSignal = !initFinished
+                if shouldSignal {
+                    initFinished = true
+                    startError = err
+                }
+                initLock.unlock()
+
+                if let self {
+                    self.stateLock.lock()
+                    if self.listener === newListener {
+                        self.listener = nil
+                        self.boundPort = 0
+                    }
+                    self.stateLock.unlock()
+                }
+                if shouldSignal {
+                    readySem.signal()
+                }
+
+            case .cancelled:
+                initLock.lock()
+                let shouldSignal = !initFinished
+                if shouldSignal {
+                    initFinished = true
+                }
+                initLock.unlock()
+
+                if let self {
+                    self.stateLock.lock()
+                    if self.listener === newListener {
+                        self.listener = nil
+                        self.boundPort = 0
+                    }
+                    self.stateLock.unlock()
+                }
+                if shouldSignal {
+                    readySem.signal()
+                }
+
             default:
                 break
             }
@@ -88,37 +186,54 @@ final class LocalHTTPServer {
             self?.handleConnection(conn)
         }
 
+        stateLock.lock()
+        self.listener = newListener
+        self.boundPort = 0
+        stateLock.unlock()
+
         newListener.start(queue: queue)
         let waitResult = readySem.wait(timeout: .now() + 5.0)
+
+        initLock.lock()
+        let errCopy = startError
+        let portCopy = resolvedPort
+        initFinished = true
+        initLock.unlock()
+
         if waitResult == .timedOut {
-            newListener.cancel()
+            stop()
             throw LocalServerError.failedToBind("等待端口就绪超时")
         }
-        if let err = startError {
-            newListener.cancel()
+        if let err = errCopy {
+            stop()
             throw LocalServerError.failedToBind(err.localizedDescription)
         }
-        guard port > 0 else {
-            newListener.cancel()
+        guard portCopy > 0 else {
+            stop()
             throw LocalServerError.failedToBind("未分配到有效本地端口")
         }
 
-        self.listener = newListener
-        return port
+        stateLock.lock()
+        self.boundPort = portCopy
+        stateLock.unlock()
+        return portCopy
     }
 
     func stop() {
-        listener?.cancel()
+        stateLock.lock()
+        let active = listener
         listener = nil
-        port = 0
+        boundPort = 0
+        stateLock.unlock()
+        active?.cancel()
     }
 
     private func handleConnection(_ connection: NWConnection) {
         connection.start(queue: queue)
-        receiveHTTPRequest(on: connection, buffer: Data())
+        receiveHTTPRequest(on: connection, buffer: ReceiveBuffer())
     }
 
-    private func receiveHTTPRequest(on connection: NWConnection, buffer: Data) {
+    private func receiveHTTPRequest(on connection: NWConnection, buffer: ReceiveBuffer) {
         connection.receive(minimumIncompleteLength: 1, maximumLength: 65_536) { [weak self] data, _, isComplete, error in
             guard let self else {
                 connection.cancel()
@@ -129,67 +244,109 @@ final class LocalHTTPServer {
                 return
             }
 
-            var accumulated = buffer
             if let chunk = data, !chunk.isEmpty {
-                accumulated.append(chunk)
+                buffer.append(chunk)
             }
 
-            if let headerEnd = accumulated.range(of: Data("\r\n\r\n".utf8)) {
-                let headerData = accumulated[..<headerEnd.lowerBound]
-                let bodyStart = headerEnd.upperBound
-                guard let headerText = String(data: headerData, encoding: .utf8) else {
-                    self.sendResponse(on: connection, status: 400, statusText: "Bad Request", contentType: "text/plain", body: Data("Bad Request".utf8))
-                    return
-                }
-                let lines = headerText.components(separatedBy: "\r\n")
-                guard let requestLine = lines.first else {
-                    self.sendResponse(on: connection, status: 400, statusText: "Bad Request", contentType: "text/plain", body: Data("Bad Request".utf8))
-                    return
-                }
-                let parts = requestLine.split(separator: " ", maxSplits: 2)
-                guard parts.count >= 2 else {
-                    self.sendResponse(on: connection, status: 400, statusText: "Bad Request", contentType: "text/plain", body: Data("Bad Request".utf8))
-                    return
-                }
+            if buffer.headerEndOffset == nil {
+                let snapshot = buffer.joinedData()
+                if let headerEnd = snapshot.range(of: Data("\r\n\r\n".utf8)) {
+                    let headerData = snapshot[..<headerEnd.lowerBound]
+                    guard let headerText = String(data: headerData, encoding: .utf8) else {
+                        self.sendResponse(on: connection, status: 400, statusText: "Bad Request", contentType: "text/plain", body: Data("Bad Request".utf8))
+                        return
+                    }
+                    let lines = headerText.components(separatedBy: "\r\n")
+                    guard let requestLine = lines.first else {
+                        self.sendResponse(on: connection, status: 400, statusText: "Bad Request", contentType: "text/plain", body: Data("Bad Request".utf8))
+                        return
+                    }
+                    let parts = requestLine.split(separator: " ", maxSplits: 2)
+                    guard parts.count >= 2 else {
+                        self.sendResponse(on: connection, status: 400, statusText: "Bad Request", contentType: "text/plain", body: Data("Bad Request".utf8))
+                        return
+                    }
 
-                let method = String(parts[0]).uppercased()
-                let rawTarget = String(parts[1])
-                let path = rawTarget.split(separator: "?", maxSplits: 1).first.map(String.init) ?? "/"
+                    buffer.method = String(parts[0]).uppercased()
+                    let rawTarget = String(parts[1])
+                    buffer.path = rawTarget.split(separator: "?", maxSplits: 1).first.map(String.init) ?? "/"
+                    buffer.headerEndOffset = headerEnd.upperBound
 
-                var contentLength = 0
-                for line in lines.dropFirst() {
-                    if let colon = line.firstIndex(of: ":") {
-                        let key = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
-                        if key == "content-length" {
+                    for line in lines.dropFirst() {
+                        if let colon = line.firstIndex(of: ":") {
+                            let key = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
                             let val = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
-                            contentLength = Int(val) ?? 0
+                            if key == "content-length" {
+                                guard let parsed = Int(val), parsed >= 0 else {
+                                    self.sendResponse(on: connection, status: 400, statusText: "Bad Request", contentType: "text/plain", body: Data("Invalid Content-Length".utf8))
+                                    return
+                                }
+                                buffer.contentLength = parsed
+                            } else if key == "transfer-encoding" && val.lowercased().contains("chunked") {
+                                buffer.isChunkedTransfer = true
+                            }
                         }
                     }
-                }
 
-                let bodyReceived = accumulated.count - bodyStart
-                if bodyReceived < contentLength && !isComplete {
-                    self.receiveHTTPRequest(on: connection, buffer: accumulated)
+                    if buffer.isChunkedTransfer {
+                        self.sendResponse(on: connection, status: 501, statusText: "Not Implemented", contentType: "text/plain", body: Data("Chunked Transfer-Encoding is not supported".utf8))
+                        return
+                    }
+
+                    let expectsBody = buffer.method == "PUT" || buffer.method == "POST"
+                    if expectsBody && buffer.contentLength == nil {
+                        self.sendResponse(on: connection, status: 411, statusText: "Length Required", contentType: "text/plain", body: Data("Content-Length required".utf8))
+                        return
+                    }
+
+                    let expectedLength = buffer.contentLength ?? 0
+                    if expectedLength > Self.maxBodyBytes {
+                        self.sendResponse(on: connection, status: 413, statusText: "Payload Too Large", contentType: "text/plain", body: Data("Payload exceeds limit".utf8))
+                        return
+                    }
+                } else {
+                    if isComplete || buffer.totalBytes > Self.maxHeaderBytes {
+                        connection.cancel()
+                        return
+                    }
+                    self.receiveHTTPRequest(on: connection, buffer: buffer)
                     return
                 }
-
-                let bodyData: Data
-                if contentLength > 0 && bodyStart < accumulated.count {
-                    let endIdx = min(accumulated.count, bodyStart + contentLength)
-                    bodyData = accumulated.subdata(in: bodyStart..<endIdx)
-                } else {
-                    bodyData = Data()
-                }
-
-                self.routeRequest(method: method, path: path, body: bodyData, connection: connection)
-                return
             }
 
-            if isComplete || accumulated.count > 16 * 1024 * 1024 {
+            guard let bodyStart = buffer.headerEndOffset else {
                 connection.cancel()
                 return
             }
-            self.receiveHTTPRequest(on: connection, buffer: accumulated)
+
+            let expectedLength = buffer.contentLength ?? 0
+            let bodyReceived = buffer.totalBytes - bodyStart
+
+            if bodyReceived > Self.maxBodyBytes {
+                self.sendResponse(on: connection, status: 413, statusText: "Payload Too Large", contentType: "text/plain", body: Data("Payload exceeds limit".utf8))
+                return
+            }
+
+            if bodyReceived < expectedLength {
+                if isComplete {
+                    // Client closed mid-body (e.g. terminated worker): NEVER write truncated payload!
+                    self.sendResponse(on: connection, status: 400, statusText: "Bad Request", contentType: "text/plain", body: Data("Truncated request body".utf8))
+                    return
+                }
+                self.receiveHTTPRequest(on: connection, buffer: buffer)
+                return
+            }
+
+            let full = buffer.joinedData()
+            let bodyData: Data
+            if expectedLength > 0 && bodyStart < full.count {
+                let endIdx = min(full.count, bodyStart + expectedLength)
+                bodyData = full.subdata(in: bodyStart..<endIdx)
+            } else {
+                bodyData = Data()
+            }
+
+            self.routeRequest(method: buffer.method, path: buffer.path, body: bodyData, connection: connection)
         }
     }
 
@@ -198,6 +355,30 @@ final class LocalHTTPServer {
 
         if method == "GET" && (decodedPath == "/" || decodedPath == "/index.html") {
             serveFile(at: webRoot.appendingPathComponent("index.html"), connection: connection)
+            return
+        }
+
+        if method == "POST" && decodedPath == "/ios/data/batch" {
+            guard !body.isEmpty,
+                  let parsed = try? JSONSerialization.jsonObject(with: body) as? [String: String],
+                  !parsed.isEmpty else {
+                sendResponse(on: connection, status: 400, statusText: "Bad Request", contentType: "text/plain; charset=utf-8", body: Data("Invalid batch payload".utf8))
+                return
+            }
+            var dataMap: [String: Data] = [:]
+            for (name, text) in parsed {
+                dataMap[name] = Data(text.utf8)
+            }
+            do {
+                try dataStore.writeFilesBatch(dataMap)
+                sendResponse(on: connection, status: 200, statusText: "OK", contentType: "application/json", body: Data("{\"ok\":true}".utf8))
+            } catch DataStoreError.forbiddenFilename {
+                sendResponse(on: connection, status: 403, statusText: "Forbidden", contentType: "text/plain; charset=utf-8", body: Data("Forbidden".utf8))
+            } catch DataStoreError.emptyPayload {
+                sendResponse(on: connection, status: 400, statusText: "Bad Request", contentType: "text/plain; charset=utf-8", body: Data("Empty file in batch".utf8))
+            } catch {
+                sendResponse(on: connection, status: 500, statusText: "Internal Server Error", contentType: "text/plain; charset=utf-8", body: Data(error.localizedDescription.utf8))
+            }
             return
         }
 
@@ -222,6 +403,8 @@ final class LocalHTTPServer {
                     sendResponse(on: connection, status: 200, statusText: "OK", contentType: "application/json", body: Data("{\"ok\":true}".utf8))
                 } catch DataStoreError.forbiddenFilename {
                     sendResponse(on: connection, status: 403, statusText: "Forbidden", contentType: "text/plain; charset=utf-8", body: Data("Forbidden".utf8))
+                } catch DataStoreError.emptyPayload {
+                    sendResponse(on: connection, status: 400, statusText: "Bad Request", contentType: "text/plain; charset=utf-8", body: Data("Empty payload rejected".utf8))
                 } catch {
                     sendResponse(on: connection, status: 500, statusText: "Internal Server Error", contentType: "text/plain; charset=utf-8", body: Data(error.localizedDescription.utf8))
                 }
@@ -269,8 +452,9 @@ final class LocalHTTPServer {
             sendResponse(on: connection, status: 403, statusText: "Forbidden", contentType: "text/plain", body: Data("Forbidden".utf8))
             return
         }
-        let target = root.appendingPathComponent(relative).standardizedFileURL
-        guard target.path.hasPrefix(root.standardizedFileURL.path) else {
+        let canonicalRoot = root.resolvingSymlinksInPath().standardizedFileURL.path
+        let target = root.appendingPathComponent(relative).resolvingSymlinksInPath().standardizedFileURL
+        guard target.path.hasPrefix(canonicalRoot + "/") else {
             sendResponse(on: connection, status: 403, statusText: "Forbidden", contentType: "text/plain", body: Data("Forbidden".utf8))
             return
         }
@@ -279,7 +463,7 @@ final class LocalHTTPServer {
 
     private func serveFile(at fileURL: URL, connection: NWConnection) {
         guard FileManager.default.fileExists(atPath: fileURL.path),
-              let data = try? Data(contentsOf: fileURL) else {
+              let data = try? Data(contentsOf: fileURL, options: .mappedIfSafe) else {
             sendResponse(on: connection, status: 404, statusText: "Not Found", contentType: "text/plain; charset=utf-8", body: Data("Not Found".utf8))
             return
         }
@@ -295,11 +479,24 @@ final class LocalHTTPServer {
             "Content-Length: \(body.count)\r\n" +
             "Cache-Control: no-store\r\n" +
             "Connection: close\r\n\r\n"
-        var payload = Data(header.utf8)
-        payload.append(body)
+        let headerData = Data(header.utf8)
 
-        connection.send(content: payload, completion: .contentProcessed { _ in
-            connection.cancel()
+        if body.isEmpty {
+            connection.send(content: headerData, completion: .contentProcessed { _ in
+                connection.cancel()
+            })
+            return
+        }
+
+        // Send header and body separately to avoid duplicating large WASM/wheel payloads in RAM
+        connection.send(content: headerData, isComplete: false, completion: .contentProcessed { error in
+            if error != nil {
+                connection.cancel()
+                return
+            }
+            connection.send(content: body, isComplete: true, completion: .contentProcessed { _ in
+                connection.cancel()
+            })
         })
     }
 }
