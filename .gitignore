@@ -1,0 +1,43 @@
+# Strict allowlist: ignore every file by default, allow directory traversal only for allowlisted paths
+*
+!*/
+
+# Root allowlisted source & seed files (strictly anchored to repo root)
+!/.gitignore
+!/pl5_web_app.py
+!/pl5_fetch_and_analyze.py
+!/pl5_ml_predictor.py
+!/pl5_recent_patterns.py
+!/pl5_combined_fusion.py
+!/pl5_history.json
+!/pl5_history.csv
+!/pl5_history_full.json
+!/pl5_history_full.csv
+
+# Allowlisted subtrees
+!/.github/
+!/.github/**
+!/docs/
+!/docs/superpowers/
+!/docs/superpowers/**
+!/ios_app/
+!/ios_app/**
+
+# Re-ignore generated, cached, and build artifacts inside ios_app
+/ios_app/Resources/pyodide/
+/ios_app/Resources/pyodide/**
+/ios_app/Resources/pl5_python/
+/ios_app/Resources/pl5_python/**
+/ios_app/Resources/pl5_data/
+/ios_app/Resources/pl5_data/**
+/ios_app/Resources/web/index.html
+/ios_app/PL5Analyzer.xcodeproj/
+/ios_app/PL5Analyzer.xcodeproj/**
+/ios_app/build/
+/ios_app/build/**
+
+# OS & Python scratch files
+**/.DS_Store
+**/__pycache__/
+**/__pycache__/**
+**/*.pyc
